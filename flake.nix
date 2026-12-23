@@ -24,6 +24,16 @@
       overlays = [
         nix-vscode-extensions.overlays.default
 
+        # GNOME Settings can receive an audio card with no active profile.
+        # Backport libgvc !38 here so the system and Home launch the same
+        # corrected package rather than overriding one of the two entries.
+        # https://gitlab.gnome.org/GNOME/libgnome-volume-control/-/issues/47
+        (_: prev: {
+          gnome-control-center = prev.gnome-control-center.overrideAttrs (old: {
+            patches = (old.patches or [ ]) ++ [ ./patches/libgvc-no-active-profile.patch ];
+          });
+        })
+
         # openldap's syncreplication self-tests (test017 / test018) rely
         # on `sleep 7` for the consumer slapd to catch up — flakes under
         # any build-host load. nixpkgs CI hits the same flake (NixOS/
