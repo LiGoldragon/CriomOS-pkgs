@@ -24,6 +24,19 @@
       overlays = [
         nix-vscode-extensions.overlays.default
 
+        # niri keeps the idle time, and says nothing of who holds it: its
+        # Wayland inhibitors are not logged, its D-Bus ones only at a level
+        # that release builds leave out. Each hold and each release is written
+        # to its journal by the program's name, so that a screen that does not
+        # go off is explained in one look. Here, since the session starts the
+        # system's niri and Home names it too. No upstream issue is open on it.
+        # https://github.com/niri-wm/niri/blob/v26.04/src/dbus/freedesktop_screensaver.rs
+        (_: prev: {
+          niri = prev.niri.overrideAttrs (old: {
+            patches = (old.patches or [ ]) ++ [ ./patches/niri-idle-holder-names.patch ];
+          });
+        })
+
         # openldap's syncreplication self-tests (test017 / test018) rely
         # on `sleep 7` for the consumer slapd to catch up — flakes under
         # any build-host load. nixpkgs CI hits the same flake (NixOS/
