@@ -1,0 +1,130 @@
+diff --git a/src/dbus/freedesktop_screensaver.rs b/src/dbus/freedesktop_screensaver.rs
+index facb2f2..85a1f9d 100644
+--- a/src/dbus/freedesktop_screensaver.rs
++++ b/src/dbus/freedesktop_screensaver.rs
+@@ -58,11 +58,14 @@ impl ScreenSaver {
+             }
+         }
+ 
+-        cookie.ok_or_else(|| fdo::Error::Failed(String::from("no available cookie")))
++        let cookie =
++            cookie.ok_or_else(|| fdo::Error::Failed(String::from("no available cookie")))?;
++        debug!("idle held by `{application_name}` for `{reason_for_inhibit}`, cookie {cookie}");
++        Ok(cookie)
+     }
+ 
+     async fn un_inhibit(&mut self, cookie: u32) -> fdo::Result<()> {
+-        trace!("fdo uninhibit, cookie: {cookie}");
++        debug!("idle let go, cookie {cookie}");
+ 
+         let mut inhibitors = self.inhibitors.lock().unwrap();
+ 
+@@ -118,7 +121,13 @@ async fn monitor_disappeared_clients(
+             trace!("fdo ScreenSaver client disappeared: {name}");
+ 
+             let mut inhibitors = inhibitors.lock().unwrap();
+-            inhibitors.retain(|_, owner| owner != name);
++            inhibitors.retain(|cookie, owner| {
++                let gone = owner == name;
++                if gone {
++                    debug!("idle let go, cookie {cookie}: its program is gone");
++                }
++                !gone
++            });
+             is_inhibited.store(!inhibitors.is_empty(), Ordering::SeqCst);
+         } else {
+             error!("non-null new_owner should've been filtered out");
+diff --git a/src/handlers/mod.rs b/src/handlers/mod.rs
+index 3532078..7f11beb 100644
+--- a/src/handlers/mod.rs
++++ b/src/handlers/mod.rs
+@@ -3,7 +3,7 @@ mod compositor;
+ mod layer_shell;
+ mod xdg_shell;
+ 
+-use std::fs::File;
++use std::fs::{self, File};
+ use std::io::Write;
+ use std::os::fd::OwnedFd;
+ use std::sync::Arc;
+@@ -89,7 +89,7 @@ use crate::protocols::virtual_pointer::{
+     VirtualPointerInputBackend, VirtualPointerManagerState, VirtualPointerMotionAbsoluteEvent,
+     VirtualPointerMotionEvent,
+ };
+-use crate::utils::{output_size, send_scale_transform};
++use crate::utils::{get_credentials_for_surface, output_size, send_scale_transform};
+ use crate::{
+     delegate_ext_workspace, delegate_foreign_toplevel, delegate_gamma_control,
+     delegate_mutter_x11_interop, delegate_output_management, delegate_screencopy,
+@@ -521,13 +521,27 @@ impl IdleNotifierHandler for State {
+ }
+ delegate_idle_notify!(State);
+ 
++/// The program behind a surface: its name and process ID.
++fn program_of(surface: &WlSurface) -> String {
++    let pid = get_credentials_for_surface(surface).map(|credentials| credentials.pid);
++    let name = pid.and_then(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).ok());
++    match (name, pid) {
++        (Some(name), Some(pid)) => format!("{} ({pid})", name.trim_end()),
++        _ => String::from("an unknown program"),
++    }
++}
++
+ impl IdleInhibitHandler for State {
+     fn inhibit(&mut self, surface: WlSurface) {
+-        self.niri.idle_inhibiting_surfaces.insert(surface);
++        let holder = program_of(&surface);
++        debug!("idle held by the window of {holder}");
++        self.niri.idle_inhibiting_surfaces.insert(surface, holder);
+     }
+ 
+     fn uninhibit(&mut self, surface: WlSurface) {
+-        self.niri.idle_inhibiting_surfaces.remove(&surface);
++        if let Some(holder) = self.niri.idle_inhibiting_surfaces.remove(&surface) {
++            debug!("idle let go by the window of {holder}");
++        }
+     }
+ }
+ delegate_idle_inhibit!(State);
+diff --git a/src/niri.rs b/src/niri.rs
+index ec40e01..5a9bc86 100644
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -330,7 +330,8 @@ pub struct Niri {
+     pub bind_repeat_timer: Option<RegistrationToken>,
+     pub keyboard_focus: KeyboardFocus,
+     pub layer_shell_on_demand_focus: Option<LayerSurface>,
+-    pub idle_inhibiting_surfaces: HashSet<WlSurface>,
++    /// Surfaces that inhibit idle, and the program behind each.
++    pub idle_inhibiting_surfaces: HashMap<WlSurface, String>,
+     pub is_fdo_idle_inhibited: Arc<AtomicBool>,
+     pub keyboard_shortcuts_inhibiting_surfaces: HashMap<WlSurface, KeyboardShortcutsInhibitor>,
+ 
+@@ -2565,7 +2566,7 @@ impl Niri {
+             seat,
+             keyboard_focus: KeyboardFocus::Layout { surface: None },
+             layer_shell_on_demand_focus: None,
+-            idle_inhibiting_surfaces: HashSet::new(),
++            idle_inhibiting_surfaces: HashMap::new(),
+             is_fdo_idle_inhibited: Arc::new(AtomicBool::new(false)),
+             keyboard_shortcuts_inhibiting_surfaces: HashMap::new(),
+             xkb_from_locale1: None,
+@@ -3993,10 +3994,16 @@ impl Niri {
+     pub fn refresh_idle_inhibit(&mut self) {
+         let _span = tracy_client::span!("Niri::refresh_idle_inhibit");
+ 
+-        self.idle_inhibiting_surfaces.retain(|s| s.is_alive());
++        self.idle_inhibiting_surfaces.retain(|surface, holder| {
++            let alive = surface.is_alive();
++            if !alive {
++                debug!("idle let go by the window of {holder}: it is gone");
++            }
++            alive
++        });
+ 
+         let is_inhibited = self.is_fdo_idle_inhibited.load(Ordering::SeqCst)
+-            || self.idle_inhibiting_surfaces.iter().any(|surface| {
++            || self.idle_inhibiting_surfaces.keys().any(|surface| {
+                 with_states(surface, |states| {
+                     surface_primary_scanout_output(surface, states).is_some()
+                 })
